@@ -72,6 +72,7 @@ mod win {
 
     pub const GENERIC_WRITE: u32 = 0x4000_0000;
     pub const FILE_SHARE_READ: u32 = 0x0000_0001;
+    pub const CREATE_NEW: u32 = 1;
     pub const CREATE_ALWAYS: u32 = 2;
     pub const FILE_ATTRIBUTE_NORMAL: u32 = 0x80;
     pub const FILE_FLAG_SEQUENTIAL_SCAN: u32 = 0x0800_0000;
@@ -688,6 +689,9 @@ struct Config {
     seed: u64,
     /// Generator worker threads; 0 = auto (see `resolve_threads`).
     threads: usize,
+    dry_run: bool,
+    json: bool,
+    no_clobber: bool,
 }
 
 const DEFAULT_SIZE: u64 = 1024 * 1024 * 1024; // 1 GiB
@@ -804,6 +808,10 @@ OPTIONS:
                              (default: true)
         --seed <HEX>         64-bit hex seed for repeatable output
         --threads <N>        Generator threads (default: auto; 1-64)
+        --dry-run            Preview the validated settings without writing files
+        --json               Print one JSON result to stdout; progress stays on stderr
+        --max-bytes <SIZE>   Refuse to generate a larger output file
+        --no-clobber         Refuse to overwrite the output or needle index
     -h, --help               Show this help
     -V, --version            Show version
 
@@ -831,6 +839,10 @@ fn parse_args() -> Result<Config, (String, i32)> {
     let mut unbuffered = true;
     let mut seed: u64 = DEFAULT_SEED;
     let mut threads: usize = 0;
+    let mut dry_run = false;
+    let mut json = false;
+    let mut no_clobber = false;
+    let mut max_bytes = None;
 
     let usage_err = |msg: &str| -> (String, i32) {
         (
@@ -940,6 +952,23 @@ fn parse_args() -> Result<Config, (String, i32)> {
                     .filter(|&n| n <= 64)
                     .ok_or_else(|| usage_err(&format!("bad --threads '{v}' (want 0-64)")))?;
             }
+            "--max-bytes" => {
+                let v = take_value(&mut i, "--max-bytes")?;
+                max_bytes = Some(
+                    parse_size(&v)
+                        .ok_or_else(|| usage_err(&format!("bad --max-bytes value '{v}'")))?,
+                );
+            }
+            "--dry-run" | "--json" | "--no-clobber" => {
+                if inline_val.is_some() {
+                    return Err(usage_err(&format!("{flag} does not take a value")));
+                }
+                match flag.as_str() {
+                    "--dry-run" => dry_run = true,
+                    "--json" => json = true,
+                    _ => no_clobber = true,
+                }
+            }
             "--seed" => {
                 let v = take_value(&mut i, "--seed")?;
                 seed = parse_seed(&v)
@@ -962,6 +991,21 @@ fn parse_args() -> Result<Config, (String, i32)> {
         Some(p) => p,
         None => return Err(usage_err("missing OUTPUT_PATH")),
     };
+
+    if max_bytes.is_some_and(|limit| size > limit) {
+        return Err(usage_err("requested output exceeds --max-bytes"));
+    }
+    // The writer passes lengths to Win32 as signed 64-bit integers.
+    let writer_limit = if unbuffered {
+        (i64::MAX as u64) & !(SECTOR_SIZE - 1)
+    } else {
+        i64::MAX as u64
+    };
+    if size > writer_limit {
+        return Err(usage_err(
+            "requested size exceeds the writer's supported range",
+        ));
+    }
 
     // Profile defaults for the line range / EOL, with user values winning.
     let (def_min, def_max) = profile.default_line_range();
@@ -999,6 +1043,9 @@ fn parse_args() -> Result<Config, (String, i32)> {
         unbuffered,
         seed,
         threads,
+        dry_run,
+        json,
+        no_clobber,
     })
 }
 
@@ -1096,7 +1143,12 @@ impl OutputFile {
     /// can open it while it is still being written. The file is then
     /// pre-allocated to `alloc_bytes` (the padded size) with
     /// `FILE_ALLOCATION_INFO` so NTFS lays it down in one extent.
-    fn create(path: &str, unbuffered: bool, alloc_bytes: u64) -> Result<Self, String> {
+    fn create(
+        path: &str,
+        unbuffered: bool,
+        alloc_bytes: u64,
+        no_clobber: bool,
+    ) -> Result<Self, String> {
         #[cfg(windows)]
         unsafe {
             let wide: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
@@ -1109,7 +1161,11 @@ impl OutputFile {
                 win::GENERIC_WRITE,
                 win::FILE_SHARE_READ,
                 std::ptr::null_mut(),
-                win::CREATE_ALWAYS,
+                if no_clobber {
+                    win::CREATE_NEW
+                } else {
+                    win::CREATE_ALWAYS
+                },
                 flags,
                 std::ptr::null_mut(),
             );
@@ -1146,8 +1202,13 @@ impl OutputFile {
         #[cfg(not(windows))]
         {
             use std::io::Seek as _;
-            let mut file =
-                std::fs::File::create(path).map_err(|e| format!("cannot create '{path}': {e}"))?;
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(no_clobber)
+                .create(!no_clobber)
+                .truncate(!no_clobber)
+                .open(path)
+                .map_err(|e| format!("cannot create '{path}': {e}"))?;
             if alloc_bytes > 0 {
                 // Pre-allocation stand-in: extending the length up front keeps
                 // the observable behaviour (size, then exact truncation)
@@ -2629,7 +2690,25 @@ fn run(cfg: &Config) -> Result<RunSummary, String> {
 
     // The file is created (and pre-allocated) before any thread starts, so
     // a create failure is a plain error return, never a stuck pipeline.
-    let mut output = OutputFile::create(&cfg.output_path, cfg.unbuffered, padded_total)?;
+    let index_path = cfg
+        .needle
+        .as_ref()
+        .map(|_| format!("{}.index", cfg.output_path));
+    if cfg.no_clobber {
+        if let Some(path) = &index_path {
+            match std::fs::symlink_metadata(path) {
+                Ok(_) => return Err(format!("needle index '{path}' already exists")),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(format!("cannot inspect needle index '{path}': {e}")),
+            }
+        }
+    }
+    let mut output = OutputFile::create(
+        &cfg.output_path,
+        cfg.unbuffered,
+        padded_total,
+        cfg.no_clobber,
+    )?;
     let gen_threads = resolve_threads(cfg);
 
     eprintln!(
@@ -2838,8 +2917,7 @@ fn run(cfg: &Config) -> Result<RunSummary, String> {
     // Needle sidecar: `<output>.index`, tab-separated so a test harness can
     // read it with a plain split. Offsets are byte offsets into the output
     // file; line numbers are 1-based.
-    let index_path = if cfg.needle.is_some() {
-        let path = format!("{}.index", cfg.output_path);
+    if let Some(path) = &index_path {
         let needle_text = String::from_utf8_lossy(cfg.needle.as_deref().unwrap_or(&[]));
         let mut text = String::new();
         text.push_str("# largetxt-gen needle index v1\n");
@@ -2852,12 +2930,15 @@ fn run(cfg: &Config) -> Result<RunSummary, String> {
                 hit.byte_offset, hit.line_number, needle_text
             ));
         }
-        std::fs::write(&path, text)
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(cfg.no_clobber)
+            .create(!cfg.no_clobber)
+            .truncate(!cfg.no_clobber)
+            .open(path)
+            .and_then(|mut file| file.write_all(text.as_bytes()))
             .map_err(|e| format!("cannot write needle index '{path}': {e}"))?;
-        Some(path)
-    } else {
-        None
-    };
+    }
 
     eprintln!(); // end the \r progress line
     Ok(RunSummary {
@@ -2902,6 +2983,53 @@ fn print_progress(total: u64, done: u64, elapsed: f64, inst_rate: f64) {
     let _ = std::io::stderr().flush();
 }
 
+fn json_string(value: &str) -> String {
+    use std::fmt::Write as _;
+    let mut output = String::from("\"");
+    for c in value.chars() {
+        match c {
+            '"' => output.push_str("\\\""),
+            '\\' => output.push_str("\\\\"),
+            '\0'..='\u{001f}' => write!(output, "\\u{:04x}", u32::from(c)).unwrap(),
+            _ => output.push(c),
+        }
+    }
+    output.push('"');
+    output
+}
+
+fn print_json(cfg: &Config, summary: Option<(&RunSummary, f64)>) {
+    let output = json_string(&cfg.output_path);
+    let profile = cfg.profile.name();
+    let eol = cfg.eol.name();
+    let seed = cfg.seed;
+    let size = cfg.size;
+    let plan = cfg.dry_run;
+    let no_clobber = cfg.no_clobber;
+    let unbuffered = cfg.unbuffered;
+    let threads = resolve_threads(cfg);
+    let line_min = cfg.line_min;
+    let line_max = cfg.line_max;
+    let null_rate = cfg.null_rate;
+    let needle = cfg.needle.as_ref().map_or("null".to_string(), |bytes| {
+        json_string(&String::from_utf8_lossy(bytes))
+    });
+    let needle_every = cfg
+        .needle
+        .as_ref()
+        .map_or("null".to_string(), |_| cfg.needle_every.to_string());
+    let index_path = cfg.needle.as_ref().map_or("null".to_string(), |_| {
+        json_string(&format!("{}.index", cfg.output_path))
+    });
+    let detail = summary.map_or(String::new(), |(s, avg)| format!(
+        ",\"bytes_written\":{},\"elapsed_seconds\":{},\"bytes_per_second\":{},\"sha256\":\"{}\",\"needle_count\":{}",
+        s.bytes_written, s.elapsed_secs, avg, s.sha256_hex, s.needle_count
+    ));
+    println!(
+        "{{\"version\":1,\"dry_run\":{plan},\"output_path\":{output},\"size_bytes\":{size},\"profile\":\"{profile}\",\"eol\":\"{eol}\",\"seed\":\"0x{seed:016x}\",\"threads\":{threads},\"unbuffered\":{unbuffered},\"no_clobber\":{no_clobber},\"line_min\":{line_min},\"line_max\":{line_max},\"null_rate\":{null_rate},\"needle\":{needle},\"needle_every_bytes\":{needle_every},\"index_path\":{index_path}{detail}}}"
+    );
+}
+
 fn main() {
     let cfg = match parse_args() {
         Ok(c) => c,
@@ -2916,6 +3044,21 @@ fn main() {
         }
     };
 
+    if cfg.dry_run {
+        if cfg.json {
+            print_json(&cfg, None);
+        } else {
+            println!(
+                "Would generate {} ({}, seed 0x{:016x}) -> {}",
+                format_bytes(cfg.size),
+                cfg.profile.name(),
+                cfg.seed,
+                cfg.output_path
+            );
+        }
+        return;
+    }
+
     match run(&cfg) {
         Ok(summary) => {
             let avg = if summary.elapsed_secs > 0.0 {
@@ -2923,6 +3066,10 @@ fn main() {
             } else {
                 0.0
             };
+            if cfg.json {
+                print_json(&cfg, Some((&summary, avg)));
+                return;
+            }
             println!("Done: {}", cfg.output_path);
             println!(
                 "Profile: {} | seed: 0x{:016x} | eol: {}",
@@ -2960,6 +3107,14 @@ fn main() {
 mod tests {
     use super::*;
 
+    #[test]
+    fn json_paths_escape_quotes_backslashes_and_control_characters() {
+        assert_eq!(
+            json_string("a\\b\"\t\n\x01"),
+            r#""a\\b\"\u0009\u000a\u0001""#
+        );
+    }
+
     fn test_cfg(profile: Profile, seed: u64) -> Config {
         let (line_min, line_max) = profile.default_line_range();
         Config {
@@ -2976,6 +3131,9 @@ mod tests {
             unbuffered: true,
             seed,
             threads: 1,
+            dry_run: false,
+            json: false,
+            no_clobber: false,
         }
     }
 

@@ -99,9 +99,27 @@ Sizes accept `K`, `M`, `G`, `T` suffixes (binary: `1G` = 1 GiB), an optional tra
 | `--unbuffered <BOOL>` | `FILE_FLAG_NO_BUFFERING` on Windows | `true` |
 | `--seed <HEX>` | 64-bit hex seed for repeatable output | `0x5EED5EED5EED5EED` |
 | `--threads <N>` | Generator threads, 1–64 (0 = auto: cores − 2, max 16) | auto |
+| --dry-run | Show the plan without writing files | off |
+| --json | Send structured results to standard output | off |
+| --max-bytes <SIZE> | Refuse main files larger than this limit | no added limit |
+| --no-clobber | Protect existing files from overwrite | off |
 | `-h, --help` / `-V, --version` | Help / version | |
 
 Exit codes: `0` success, `1` usage error, `2` I/O error.
+
+## Local AI and scripts
+
+Preview the request without writing anything, then remove --dry-run once you
+have reviewed it:
+
+    largetxt-gen fixture.txt --size 16K --profile needle-bench --json --dry-run --max-bytes 1M --no-clobber
+
+--json prints a single object on standard output with the planned size and
+settings. An actual run also includes the byte count, checksum, and needle
+count. Progress and errors stay on standard error; check the exit code before
+using an output file. --max-bytes limits the main output size, not the size of
+the needle index or temporary sector padding. --no-clobber protects existing
+output and index files; if a write fails, a new output file may still exist.
 
 ## How it works
 

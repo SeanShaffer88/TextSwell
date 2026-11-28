@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Local tools can preview file generation without writing anything, set a maximum file size, protect existing files, and read the result without picking through progress messages.
+
 ## 0.3.4 — 2026-11-03
 
 - Preserve the exact requested file length for unbuffered Windows output,
