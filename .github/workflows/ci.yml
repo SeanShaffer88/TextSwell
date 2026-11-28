@@ -35,3 +35,8 @@ jobs:
           $bytes = [System.IO.File]::ReadAllBytes("smoke.txt")
           $text = [System.Text.Encoding]::UTF8.GetString($bytes)
           if (-not $text.Contains("TARGET_STRING")) { throw "needle missing" }
+
+          $plan = & $exe fixture.txt --size 4097 --dry-run --json --max-bytes 8K --no-clobber | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0 -or -not $plan.dry_run -or $plan.size_bytes -ne 4097 -or (Test-Path fixture.txt)) { throw "invalid dry-run" }
+          $result = & $exe fixture.txt --size 4097 --json --max-bytes 8K --no-clobber | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0 -or $result.bytes_written -ne 4097 -or $result.sha256 -ne (Get-FileHash fixture.txt).Hash.ToLowerInvariant()) { throw "invalid generation result" }
