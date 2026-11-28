@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.3.5 - 2026-11-28
 
 - Local tools can preview file generation without writing anything, set a maximum file size, protect existing files, and read the result without picking through progress messages.
 
